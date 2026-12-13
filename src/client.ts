@@ -13,6 +13,7 @@ import type {
   UmbrellaDomainSecurityScore,
   UmbrellaDomainVolume,
   UmbrellaIdentitySummary,
+  UmbrellaManagedCustomer,
   UmbrellaInternalDomain,
   UmbrellaInternalNetwork,
   UmbrellaNetwork,
@@ -45,13 +46,43 @@ const FALLBACK_TOKEN_TTL_MS = 10 * 60_000;
 // reads from it. Falls back to process.env for stdio/single-tenant mode.
 const credStore = new AsyncLocalStorage<UmbrellaCredentials>();
 
+// Request-scoped child organization (WYREAI-2112). The tool dispatcher runs each
+// call inside runWithOrgId(orgId, ...) when the caller passed `orgId`; getCredentials()
+// folds it into the credentials, so every client call below inherits it without
+// each tool handler having to thread it through.
+const orgStore = new AsyncLocalStorage<string>();
+
+/** Umbrella organization IDs are numeric. Anything else is rejected before it can reach a header. */
+const ORG_ID_PATTERN = /^[0-9]{1,18}$/;
+
+/** Returns the normalized org ID, or throws if `value` is not a plausible Umbrella organization ID. Undefined/null/'' means "no child org". */
+export function normalizeOrgId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const s = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : typeof value === 'string' ? value.trim() : '';
+  if (!ORG_ID_PATTERN.test(s)) {
+    throw new Error('orgId must be a numeric Umbrella organization ID (use umbrella_list_managed_customers or umbrella_list_provider_customers to find it).');
+  }
+  return s;
+}
+
+export function runWithOrgId<T>(orgId: string | undefined, fn: () => T): T {
+  return orgId ? orgStore.run(orgId, fn) : fn();
+}
+
 export function runWithCredentials<T>(creds: UmbrellaCredentials, fn: () => T): T {
   return credStore.run(creds, fn);
 }
 
 export function getCredentials(): UmbrellaCredentials | null {
+  const creds = getBaseCredentials();
+  if (!creds) return null;
+  const orgId = orgStore.getStore();
+  return orgId ? { ...creds, orgId } : creds;
+}
+
+function getBaseCredentials(): UmbrellaCredentials | null {
   const scoped = credStore.getStore();
-  if (scoped?.apiKey && scoped?.apiSecret) return scoped;
+  if (scoped?.apiKey && scoped?.apiSecret) return { apiKey: scoped.apiKey, apiSecret: scoped.apiSecret };
   const apiKey = process.env.CISCOUMBRELLA_API_KEY;
   const apiSecret = process.env.CISCOUMBRELLA_API_SECRET;
   if (!apiKey || !apiSecret) {
@@ -83,7 +114,7 @@ interface TokenState {
   expireAt: number; // epoch ms
 }
 
-// Keyed by the FULL credential set (apiKey, apiSecret) so multiple tenants
+// Keyed by the FULL credential set (apiKey, apiSecret, orgId) so multiple tenants
 // sharing one gateway process (AsyncLocalStorage swaps credentials per
 // request) never cross-pollinate cached access tokens. JSON.stringify (not
 // a delimiter-joined string) so a delimiter character inside either
@@ -93,7 +124,7 @@ interface TokenState {
 const tokenCache = new Map<string, TokenState>();
 
 function cacheKeyFor(creds: UmbrellaCredentials): string {
-  return JSON.stringify([creds.apiKey, creds.apiSecret]);
+  return JSON.stringify([creds.apiKey, creds.apiSecret, creds.orgId ?? null]);
 }
 
 /**
@@ -123,6 +154,7 @@ export async function requestAccessToken(creds: UmbrellaCredentials): Promise<To
     headers: {
       Authorization: `Basic ${basic}`,
       'Content-Type': 'application/x-www-form-urlencoded',
+      ...orgHeaders(creds.orgId),
     },
     body: 'grant_type=client_credentials',
     signal: AbortSignal.timeout(10_000),
@@ -166,8 +198,19 @@ async function getAccessToken(creds: UmbrellaCredentials, forceRefresh = false):
   return fresh.accessToken;
 }
 
-function authHeaders(accessToken: string): Record<string, string> {
-  return { Authorization: `Bearer ${accessToken}` };
+/**
+ * Cisco documents the child-org header in two places that disagree on where it goes:
+ * the DevNet "Getting Started" page puts `X-Umbrella-OrgId` on the token request (to
+ * mint a token for the child org), and Cisco's TAC note "Manage Child Organizations
+ * with Umbrella APIs Using X-Umbrella-OrgID" puts it on each API request made with the
+ * parent token. Not verified live, so when an orgId is set this client sends it on both.
+ */
+function orgHeaders(orgId: string | undefined): Record<string, string> {
+  return orgId ? { 'X-Umbrella-OrgId': orgId } : {};
+}
+
+function authHeaders(accessToken: string, orgId?: string): Record<string, string> {
+  return { Authorization: `Bearer ${accessToken}`, ...orgHeaders(orgId) };
 }
 
 /**
@@ -182,12 +225,12 @@ async function withAccessToken<T>(
 ): Promise<T> {
   const token = await getAccessToken(creds);
   try {
-    return await fn(authHeaders(token));
+    return await fn(authHeaders(token, creds.orgId));
   } catch (err) {
     if (err instanceof UmbrellaAuthError) {
       logger.warn('Access token rejected mid-call, refreshing and retrying once');
       const refreshed = await getAccessToken(creds, true);
-      return await fn(authHeaders(refreshed));
+      return await fn(authHeaders(refreshed, creds.orgId));
     }
     throw err;
   }
@@ -300,6 +343,32 @@ export async function getInternalDomains(
 // ---------------------------------------------------------------------
 // Admin (admin/v2)
 // ---------------------------------------------------------------------
+
+/**
+ * GET /admin/v2/managed/customers - customers of a Managed Provider (MSP) console.
+ * Parent-console endpoint: always called without X-Umbrella-OrgId, even inside a
+ * runWithOrgId scope. Paged with `limit` (max 100) and `page` (1-based).
+ */
+export async function listManagedCustomers(
+  creds: UmbrellaCredentials,
+  opts: { limit?: number; page?: number } = {}
+): Promise<UmbrellaManagedCustomer[]> {
+  const parent: UmbrellaCredentials = { apiKey: creds.apiKey, apiSecret: creds.apiSecret };
+  return withAccessToken(parent, (headers) =>
+    request<UmbrellaManagedCustomer[]>(`/admin/v2/managed/customers${buildQuery({ limit: opts.limit, page: opts.page })}`, headers)
+  );
+}
+
+/** GET /admin/v2/providers/customers - customers of a Multi-org / Provider console. Parent-console endpoint, never sends X-Umbrella-OrgId. */
+export async function listProviderCustomers(
+  creds: UmbrellaCredentials,
+  opts: { limit?: number; page?: number } = {}
+): Promise<UmbrellaManagedCustomer[]> {
+  const parent: UmbrellaCredentials = { apiKey: creds.apiKey, apiSecret: creds.apiSecret };
+  return withAccessToken(parent, (headers) =>
+    request<UmbrellaManagedCustomer[]>(`/admin/v2/providers/customers${buildQuery({ limit: opts.limit, page: opts.page })}`, headers)
+  );
+}
 
 export async function listRoles(creds: UmbrellaCredentials): Promise<UmbrellaRole[]> {
   return withAccessToken(creds, (headers) => request<UmbrellaRole[]>('/admin/v2/roles', headers));

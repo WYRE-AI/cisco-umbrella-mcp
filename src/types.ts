@@ -8,6 +8,20 @@
 export interface UmbrellaCredentials {
   apiKey: string;
   apiSecret: string;
+  /**
+   * Child organization ID for a Multi-org / MSP parent key (WYREAI-2112). When set,
+   * it is sent as the `X-Umbrella-OrgId` header on the token request and on every
+   * API request. Unset (the default) means the key's own organization.
+   */
+  orgId?: string;
+}
+
+/** One entry of GET /admin/v2/managed/customers or GET /admin/v2/providers/customers. */
+export interface UmbrellaManagedCustomer {
+  customerId?: number;
+  customerName?: string;
+  seats?: number;
+  [key: string]: unknown;
 }
 
 /** Response body of POST /auth/v2/token. */

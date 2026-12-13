@@ -72,6 +72,8 @@ These limits address CVE-2026-111768 / GHSA-46jr-4wx8-v453 (memory exhaustion du
 - `umbrella_list_users` - list admin console users.
 - `umbrella_get_user` - get a specific admin console user.
 - `umbrella_list_api_keys` - list configured API keys.
+- `umbrella_list_managed_customers` - MSP / Multi-org parent keys: list child (customer) organizations of a Managed Provider console (`GET /admin/v2/managed/customers`).
+- `umbrella_list_provider_customers` - MSP / Multi-org parent keys: list child organizations of a Provider / Managed Services console (`GET /admin/v2/providers/customers`). Try this one if the managed listing returns an error or nothing for your console type.
 
 ### Policies
 - `umbrella_list_destination_lists` - list destination (allow/block) lists.
@@ -99,6 +101,17 @@ These limits address CVE-2026-111768 / GHSA-46jr-4wx8-v453 (memory exhaustion du
 
 Every Reports/Investigate/Deployments/Admin/Policies list tool that Cisco's docs don't fully enumerate the filter set for accepts an optional `additionalParams` object, passed through verbatim as extra query-string parameters (e.g. `categories`, `identityids`, `verdict`, `domains` on Reports endpoints) - documented Cisco filters this client doesn't model as first-class arguments.
 
+## MSP / Multi-org child organizations
+
+With an API key created on a Multi-org or MSP (provider) console, every tool normally runs against the **parent** organization only. To work with a child (customer) organization:
+
+1. Call `umbrella_list_managed_customers` (or `umbrella_list_provider_customers`) and note the `customerId` of the child.
+2. Pass that value as the optional `orgId` argument of any other `umbrella_*` tool (for example `umbrella_list_sites` with `orgId: "12929"`).
+
+`orgId` is sent as the `X-Umbrella-OrgId` header. Cisco documents it in two places that differ on where it goes: the DevNet [Getting Started](https://developer.cisco.com/docs/cloud-security/umbrella-api-getting-started/) page puts it on the `/auth/v2/token` request to mint a token for the child org, and the Cisco TAC note [Manage Child Organizations with Umbrella APIs Using X-Umbrella-OrgID](https://www.cisco.com/c/en/us/support/docs/security/umbrella/225251-manage-child-organizations-with.html) puts it on each API request made with the parent token. Until that is confirmed against a live MSP credential pair, this server sends it on both, and keeps a separate cached token per (key, orgId). `orgId` must be numeric; anything else is rejected before a request is made. The two customer-listing tools act on the parent console and never send the header. Omitting `orgId` behaves exactly as before, so single-organization keys are unaffected.
+
+An alternative that needs no `orgId`: create an API key inside each child organization and connect each one separately.
+
 ## Scope
 
 This is a v1, **read-only** surface: this server only implements `GET` endpoints across Deployments, Admin, Policies, Reports, and Investigate. Explicitly deferred, all real endpoints in Cisco's own Postman collection, out of scope for now:
@@ -113,7 +126,7 @@ This is a v1, **read-only** surface: this server only implements `GET` endpoints
 
 These are provisioning/mutation actions, out of scope for a read-only monitoring connector - consistent with how other connectors in this wave (Printix, WatchGuard Cloud) deferred provisioning-heavy writes. They can be added as a follow-up if a write-capable v2 is ever needed.
 
-Also explicitly out of scope: the **Legacy** Umbrella Reporting v1/v2 APIs (different auth, different host - `investigate.api.umbrella.com` / `management.api.umbrella.com`) and any Multi-org/MSP child-organization switching via the `X-Umbrella-OrgId` header - real, documented Cisco behavior, but not covered in enough concrete request/response detail (whether it applies to the token request, every subsequent request, or both) to implement with confidence without a live credential pair to verify against.
+Also explicitly out of scope: the **Legacy** Umbrella Reporting v1/v2 APIs (different auth, different host - `investigate.api.umbrella.com` / `management.api.umbrella.com`) and the parent-console write endpoints (create, update and delete customers, access requests, trial extensions), since this server stays read-only.
 
 ## Development
 
