@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **MSP / Multi-org child organizations (WYREAI-2112).** Omit the optional `orgId` to use the key's own organization. A numeric ID of 1–18 digits sets `X-Umbrella-OrgId` on both token and API requests. Empty, whitespace-only, null or non-numeric values fail without falling back to the parent. The new `umbrella_list_managed_customers` and `umbrella_list_provider_customers` tools list child organizations and their `customerId` values on the parent console and reject `orgId`. The token cache holds up to 500 entries keyed by (key, orgId). Not yet verified against a live MSP credential pair.
+- **MSP / Multi-org child organizations (WYREAI-2112).** Omit the optional `orgId` to use the key's own organization. A numeric ID of 1–18 digits sets `X-Umbrella-OrgId` on both token and API requests. Empty, whitespace-only, null or non-numeric values fail without falling back to the parent. The new `umbrella_list_managed_customers` and `umbrella_list_provider_customers` tools list child organizations and their `customerId` values on the parent console and reject `orgId`. The token cache prunes expired entries on each write and never evicts live entries. Once it holds 500 live entries across all keys, requests for new credential and organization combinations still receive fresh tokens, but those tokens are not cached until space opens up. Not yet verified against a live MSP credential pair.
 
 ### Security
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_TOOLS, dispatchToolCall } from '../tools/index.js';
-import { normalizeOrgId, runWithCredentials } from '../client.js';
+import { normalizeOrgId, runWithCredentials, runWithOrgId } from '../client.js';
 import { textOf } from './test-helpers.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -163,10 +163,25 @@ describe('MSP child organization support (WYREAI-2112)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('does not use environment credentials for an incomplete scoped pair with a child ID', async () => {
-    const result = await runWithCredentials({ apiKey: 'key', apiSecret: '', orgId: '123' }, () =>
-      dispatchToolCall('umbrella_list_sites', {})
-    );
+  it('retains the enclosing organization across async dispatch when orgId is omitted', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ access_token: 'tok', expires_in: 3600 })).mockResolvedValueOnce(jsonResponse([]));
+
+    const result = await runWithOrgId('123', async () => {
+      await Promise.resolve();
+      return dispatchToolCall('umbrella_list_sites', {});
+    });
+
+    expect(JSON.parse(textOf(result))).toEqual([]);
+    expect(fetchMock.mock.calls.map(call => headerOf(call, 'X-Umbrella-OrgId'))).toEqual(['123', '123']);
+  });
+
+  it.each([
+    { source: 'scoped orgId', creds: { apiKey: 'key', apiSecret: '', orgId: '123' }, args: {} },
+    { source: 'dispatcher orgId', creds: { apiKey: 'key', apiSecret: '' }, args: { orgId: '123' } },
+    { source: 'no orgId', creds: { apiKey: 'key', apiSecret: '' }, args: {} },
+    { source: 'no API key', creds: { apiKey: '', apiSecret: 'secret' }, args: {} },
+  ])('rejects incomplete scoped credentials despite environment credentials ($source)', async ({ creds, args }) => {
+    const result = await runWithCredentials(creds, () => dispatchToolCall('umbrella_list_sites', args));
     expect(result.isError).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -195,32 +210,39 @@ describe('MSP child organization support (WYREAI-2112)', () => {
     await Promise.all([call('a'), call('b'), call('b', '111'), call('a', '222')]);
   });
 
-  it('evicts the least recently used tuple at 500 entries and prunes expired tokens before eviction', async () => {
-    const now = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  it('preserves 500 live tokens and caches new tuples only after expiry frees space', async () => {
+    // Start after tokens from earlier tests in the shared cache have expired.
+    const start = Date.now() + 2 * 3600_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start);
     const exchanges: string[] = [];
     fetchMock.mockImplementation(async (url: string, init: { headers: Record<string, string> }) => {
       const org = init.headers['X-Umbrella-OrgId'];
       if (url.endsWith('/auth/v2/token')) {
-        exchanges.push(org);
-        return jsonResponse({ access_token: `tok-${org}`, expires_in: org === '501' ? 1 : 3600 });
+        const pair = Buffer.from(init.headers.Authorization.slice('Basic '.length), 'base64').toString();
+        const token = `${pair}/${org}`;
+        exchanges.push(token);
+        return jsonResponse({ access_token: token, expires_in: 3600 });
       }
       return jsonResponse([init.headers.Authorization, org]);
     });
-    const call = async (orgId: number) => {
-      const result = await dispatchToolCall('umbrella_list_sites', { orgId });
-      expect(JSON.parse(textOf(result))).toEqual([`Bearer tok-${orgId}`, String(orgId)]);
+    const call = async (tenant: string, orgId: number) => {
+      const result = await runWithCredentials({ apiKey: tenant, apiSecret: 'secret' }, () =>
+        dispatchToolCall('umbrella_list_sites', { orgId })
+      );
+      expect(JSON.parse(textOf(result))).toEqual([`Bearer ${tenant}:secret/${orgId}`, String(orgId)]);
     };
     try {
-      for (let id = 1; id <= 500; id++) await call(id);
-      await call(1); // Promote 1, leaving 2 as the oldest.
-      await call(501);
-      await call(1);
-      await call(2); // Re-fetch the evicted tuple.
-      expect(exchanges.slice(500)).toEqual(['501', '2']);
-      now.mockReturnValue(101000);
-      await call(502); // Expired 501 frees a slot, preserving the oldest live entry (4).
-      await call(4);
-      expect(exchanges.slice(500)).toEqual(['501', '2', '502']);
+      for (let id = 1; id <= 500; id++) await call('a', id);
+      await call('b', 1);
+      await call('b', 1);
+      await call('a', 1);
+      await call('a', 500);
+      expect(exchanges.slice(500)).toEqual(['b:secret/1', 'b:secret/1']);
+
+      now.mockReturnValue(start + 3600_000);
+      await call('b', 1);
+      await call('b', 1);
+      expect(exchanges.slice(502)).toEqual(['b:secret/1']);
     } finally {
       now.mockRestore();
     }

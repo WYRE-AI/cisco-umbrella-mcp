@@ -65,6 +65,13 @@ export function normalizeOrgId(value: unknown): string | undefined {
   return s;
 }
 
+/**
+ * Runs fn in an organization scope that lasts through its async continuations
+ * and returns fn's return value. Accepts a string of 1–18 digits (after trimming)
+ * or a safe non-negative integer. Invalid values throw before fn runs.
+ * Passing undefined makes no selection for this call and retains any enclosing
+ * organization scope.
+ */
 export function runWithOrgId<T>(value: unknown, fn: () => T): T {
   const orgId = normalizeOrgId(value);
   return orgId === undefined ? fn() : orgStore.run(orgId, fn);
@@ -83,13 +90,12 @@ export function getCredentials(): UmbrellaCredentials | null {
 
 function getBaseCredentials(): UmbrellaCredentials | null {
   const scoped = credStore.getStore();
-  const orgId = normalizeOrgId(scoped?.orgId);
-  if (scoped?.apiKey && scoped?.apiSecret) {
+  if (scoped !== undefined) {
     const { apiKey, apiSecret } = scoped;
+    if (!apiKey || !apiSecret) return null;
+    const orgId = normalizeOrgId(scoped.orgId);
     return orgId === undefined ? { apiKey, apiSecret } : { apiKey, apiSecret, orgId };
   }
-  // Never transfer a scoped child selection to a different credential pair.
-  if (orgId !== undefined) return null;
   const apiKey = process.env.CISCOUMBRELLA_API_KEY;
   const apiSecret = process.env.CISCOUMBRELLA_API_SECRET;
   if (!apiKey || !apiSecret) {
@@ -199,9 +205,6 @@ async function getAccessToken(creds: UmbrellaCredentials, forceRefresh = false):
   const key = cacheKeyFor(creds);
   const cached = tokenCache.get(key);
   if (!forceRefresh && cached && cached.expireAt - REFRESH_SKEW_MS > Date.now()) {
-    // Map iteration order tracks recency, with the least recently used key first.
-    tokenCache.delete(key);
-    tokenCache.set(key, cached);
     return cached.accessToken;
   }
   const fresh = await requestAccessToken(creds);
@@ -209,12 +212,10 @@ async function getAccessToken(creds: UmbrellaCredentials, forceRefresh = false):
   for (const [cacheKey, token] of tokenCache) {
     if (token.expireAt <= now) tokenCache.delete(cacheKey);
   }
-  tokenCache.delete(key); // A refresh also moves the entry to the newest position.
-  if (tokenCache.size >= MAX_TOKEN_CACHE_SIZE) {
-    const oldest = tokenCache.keys().next();
-    if (!oldest.done) tokenCache.delete(oldest.value);
+  // At capacity, refresh existing tuples without displacing another live token.
+  if (tokenCache.size < MAX_TOKEN_CACHE_SIZE || tokenCache.has(key)) {
+    tokenCache.set(key, fresh);
   }
-  tokenCache.set(key, fresh);
   return fresh.accessToken;
 }
 

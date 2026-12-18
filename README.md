@@ -110,7 +110,9 @@ The optional `orgId` selects a child organization for a Multi-org or MSP parent 
 
 `orgId` is sent as the `X-Umbrella-OrgId` header. Cisco documents it in two places that differ on where it goes: the DevNet [Getting Started](https://developer.cisco.com/docs/cloud-security/umbrella-api-getting-started/) page puts it on the `/auth/v2/token` request to mint a token for the child org, and the Cisco TAC note [Manage Child Organizations with Umbrella APIs Using X-Umbrella-OrgID](https://www.cisco.com/c/en/us/support/docs/security/umbrella/225251-manage-child-organizations-with.html) puts it on each API request made with the parent token. Until that is confirmed against a live MSP credential pair, this server sends it on both.
 
-Both customer-listing tools always run on the parent console, reject an `orgId` argument and use the parent token without the header. The token cache holds up to 500 entries across all keys, with a separate token per (key, orgId).
+Both customer-listing tools always run on the parent console, reject an `orgId` argument and use the parent token without the header.
+
+The token cache prunes expired entries on each write and never evicts live entries. Once it holds 500 live entries across all keys, requests for new credential and organization combinations still receive fresh tokens, but those tokens are not cached until space opens up.
 
 An alternative that needs no `orgId`: create an API key inside each child organization and connect each one separately.
 
