@@ -217,7 +217,8 @@ function cacheToken(key: string, creds: UmbrellaCredentials, fresh: TokenState):
     else shares.set(token.pair, { count: 1, oldestKey: cacheKey });
   }
 
-  if (!tokenCache.has(key)) {
+  // Reinsert refreshed keys at the MRU end. Only new keys need admission checks.
+  if (!tokenCache.delete(key)) {
     const own = shares.get(pair);
     if (own && own.count >= MAX_TOKEN_CACHE_ENTRIES_PER_CREDENTIALS) {
       tokenCache.delete(own.oldestKey);

@@ -251,6 +251,28 @@ describe('MSP child organization support (WYREAI-2112)', () => {
     expect(exchanges.slice(27)).toEqual(['key:a/26', 'key:a/2']);
   });
 
+  it('keeps a refreshed org and evicts the next oldest org at the pair limit', async () => {
+    const start = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const { exchanges, call } = mockTokenCache();
+    try {
+      await call('refresh', 1);
+      now.mockReturnValue(start + 60_000);
+      for (let id = 2; id <= 25; id++) await call('refresh', id);
+      expect(exchanges).toHaveLength(25);
+
+      // Org 1 has 30 seconds left. All others are outside the 60-second refresh skew.
+      now.mockReturnValue(start + 3600_000 - 30_000);
+      await call('refresh', 1);
+      await call('refresh', 26);
+      await call('refresh', 1);
+      await call('refresh', 2);
+      expect(exchanges.slice(25)).toEqual(['refresh:secret/1', 'refresh:secret/26', 'refresh:secret/2']);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('serves new pairs uncached at 500 live entries until expiry frees space', async () => {
     // Start after tokens from earlier tests in the shared cache have expired.
     const start = Date.now() + 2 * 3600_000;
