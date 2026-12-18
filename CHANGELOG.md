@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MSP / Multi-org child organizations (WYREAI-2112).** Omit the optional `orgId` to use the key's own organization. A numeric ID of 1–18 digits sets `X-Umbrella-OrgId` on both token and API requests. Empty, whitespace-only, null or non-numeric values fail without falling back to the parent. The new `umbrella_list_managed_customers` and `umbrella_list_provider_customers` tools list child organizations and their `customerId` values on the parent console and reject `orgId`. The token cache prunes expired entries on each write and holds at most 500 live tokens. Each API key and secret pair can cache up to 25 tokens, one per organization including the parent. Adding another organization at that limit evicts only the pair’s own least recently used token. Live tokens are never evicted across tenants. If the cache is full and a pair is below its limit, requests for new organizations receive fresh tokens without caching them until space opens up. Not yet verified against a live MSP credential pair.
+
 ### Security
 
 - Bump vite to 7.3.8 (via vitest ^3.2.4) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).

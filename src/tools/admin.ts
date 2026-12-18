@@ -1,5 +1,5 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { getCredentials, getUser, listApiKeys, listRoles, listUsers } from '../client.js';
+import { getCredentials, getUser, listApiKeys, listManagedCustomers, listProviderCustomers, listRoles, listUsers } from '../client.js';
 import type { CallToolResult } from './types.js';
 import { ADDITIONAL_PARAMS_SCHEMA, PAGING_SCHEMA, errorResult, requireCredentials, textResult } from './shared.js';
 
@@ -28,7 +28,22 @@ export const ADMIN_TOOLS: Tool[] = [
     description: 'List all API keys configured for this Umbrella organization.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'umbrella_list_managed_customers',
+    description:
+      'MSP / Multi-org parent keys only: list the customer (child) organizations of a Managed Provider console (GET /admin/v2/managed/customers). Each customerId is the value to pass as orgId on any other umbrella_* tool to run it against that child organization. Fails on a key that belongs to a single (non-parent) organization. Paged with limit (max 100) and page (1-based).',
+    inputSchema: { type: 'object', properties: { limit: PAGING_SCHEMA.limit, page: { type: 'number', description: 'Page number, starting at 1.' } } },
+  },
+  {
+    name: 'umbrella_list_provider_customers',
+    description:
+      'MSP / Multi-org parent keys only: list the customer (child) organizations of a Provider / Managed Services console (GET /admin/v2/providers/customers). Use this if umbrella_list_managed_customers returns an error or nothing for your console type. Each customerId is the value to pass as orgId on any other umbrella_* tool. Paged with limit (max 100) and page (1-based).',
+    inputSchema: { type: 'object', properties: { limit: PAGING_SCHEMA.limit, page: { type: 'number', description: 'Page number, starting at 1.' } } },
+  },
 ];
+
+/** Parent-console tools: they act on the key's own (parent) organization and never take or send orgId. */
+export const PARENT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['umbrella_list_managed_customers', 'umbrella_list_provider_customers']);
 
 export async function handleAdminTool(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
   const creds = getCredentials();
@@ -55,6 +70,11 @@ export async function handleAdminTool(name: string, args: Record<string, unknown
     }
 
     if (name === 'umbrella_list_api_keys') return textResult(await listApiKeys(creds!));
+
+    if (name === 'umbrella_list_managed_customers' || name === 'umbrella_list_provider_customers') {
+      const opts = { limit: args.limit as number | undefined, page: args.page as number | undefined };
+      return textResult(name === 'umbrella_list_managed_customers' ? await listManagedCustomers(creds!, opts) : await listProviderCustomers(creds!, opts));
+    }
 
     return errorResult(`Unknown admin tool: ${name}`);
   } catch (err) {
