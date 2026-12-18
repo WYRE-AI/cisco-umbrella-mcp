@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **MSP / Multi-org child organizations (WYREAI-2112).** Every tool except the two customer listings takes an optional `orgId` that sets the `X-Umbrella-OrgId` header, so a parent (Multi-org or MSP console) API key can run any read against a child organization. New `umbrella_list_managed_customers` (`GET /admin/v2/managed/customers`) and `umbrella_list_provider_customers` (`GET /admin/v2/providers/customers`) list the child organizations and their `customerId`s. Cisco's DevNet docs put the header on the token request and its TAC note puts it on each API request, so it is sent on both, with a separate cached token per (key, orgId). `orgId` must be numeric. Without `orgId` nothing changes for existing single-organization keys. Not yet verified against a live MSP credential pair.
+### Security
+
+- Bump vite to 7.3.8 (via vitest ^3.2.4) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
+
+### Changed
+
+- **Docker image now runs on Node.js 26 (`node:26-alpine`); Node.js 22 is the minimum.** Node.js 20 reached end of life on 2026-04-30. This releases the Node 26 base image bump merged in #7.
 
 ### Fixed
 
