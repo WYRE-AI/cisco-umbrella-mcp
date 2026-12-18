@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_TOOLS, dispatchToolCall } from '../tools/index.js';
-import { normalizeOrgId } from '../client.js';
+import { normalizeOrgId, runWithCredentials } from '../client.js';
 import { textOf } from './test-helpers.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -104,29 +104,136 @@ describe('MSP child organization support (WYREAI-2112)', () => {
     expect(JSON.parse(textOf(c))).toEqual([{ sawOrg: null }]);
   });
 
-  it.each(['abc', '12 34', '1\r\nX-Evil: 1', '-5', '1.5', '99999999999999999999'])('rejects a non-numeric orgId (%j) before any request is made', async (bad) => {
-    const result = await dispatchToolCall('umbrella_list_sites', { orgId: bad });
+  it.each(['', null, '   ', false, {}, ['123'], -1, 1.5, Number.MAX_SAFE_INTEGER + 1, 'abc', '12 34', '1\r\nX-Evil: 1', '-5', '1.5', '99999999999999999999'].map((bad) => ({ bad })))(
+    'rejects invalid orgId $bad before any request is made', async ({ bad }) => {
+      const result = await dispatchToolCall('umbrella_list_sites', { orgId: bad });
 
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/orgId must be a numeric/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it('normalizeOrgId treats only undefined as omission', () => {
+    expect(normalizeOrgId(undefined)).toBeUndefined();
+    for (const value of [null, '', '   ']) expect(() => normalizeOrgId(value)).toThrow(/orgId/);
+    expect(normalizeOrgId(' 42 ')).toBe('42');
+    expect(normalizeOrgId(0)).toBe('0');
+    expect(normalizeOrgId('123456789012345678')).toBe('123456789012345678');
+  });
+
+  it.each(PARENT_ONLY)('%s rejects an explicit orgId before fetching', async (name) => {
+    for (const orgId of ['777', null, '']) {
+      const result = await dispatchToolCall(name, { orgId });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/always runs on the parent console.*orgId/);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('uses the scoped orgId unless overridden for one call, and shares the parent token across listings', async () => {
+    fetchMock.mockImplementation(async (url: string, init: { headers: Record<string, string> }) =>
+      url.endsWith('/auth/v2/token')
+        ? jsonResponse({ access_token: init.headers['X-Umbrella-OrgId'] ?? 'parent', expires_in: 3600 })
+        : jsonResponse([])
+    );
+
+    await runWithCredentials({ apiKey: 'scoped', apiSecret: 'secret', orgId: ' 111 ' }, async () => {
+      await dispatchToolCall('umbrella_list_sites', {});
+      await dispatchToolCall('umbrella_list_sites', { orgId: '222' });
+      for (const name of PARENT_ONLY) await dispatchToolCall(name, {});
+      await dispatchToolCall('umbrella_list_sites', {});
+    });
+
+    expect(fetchMock.mock.calls.map(call => headerOf(call, 'X-Umbrella-OrgId'))).toEqual([
+      '111', '111', '222', '222', undefined, undefined, undefined, '111',
+    ]);
+    const apiCalls = fetchMock.mock.calls.filter(([url]) => !url.endsWith('/auth/v2/token'));
+    expect(apiCalls.map(call => headerOf(call, 'Authorization'))).toEqual([
+      'Bearer 111', 'Bearer 222', 'Bearer parent', 'Bearer parent', 'Bearer 111',
+    ]);
+  });
+
+  it.each(['', '   ', 'invalid', null])('rejects invalid scoped orgId %j without parent fallback', async (orgId) => {
+    const result = await runWithCredentials({ apiKey: 'key', apiSecret: 'secret', orgId: orgId as string }, () =>
+      dispatchToolCall('umbrella_list_sites', {})
+    );
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/orgId must be a numeric/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('normalizeOrgId treats undefined, null and empty string as no child org', () => {
-    expect(normalizeOrgId(undefined)).toBeUndefined();
-    expect(normalizeOrgId(null)).toBeUndefined();
-    expect(normalizeOrgId('')).toBeUndefined();
-    expect(normalizeOrgId(' 42 ')).toBe('42');
+  it('does not use environment credentials for an incomplete scoped pair with a child ID', async () => {
+    const result = await runWithCredentials({ apiKey: 'key', apiSecret: '', orgId: '123' }, () =>
+      dispatchToolCall('umbrella_list_sites', {})
+    );
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('isolates tokens and headers across concurrent tenants and later parent calls', async () => {
+    fetchMock.mockImplementation(async (url: string, init: { headers: Record<string, string> }) => {
+      const org = init.headers['X-Umbrella-OrgId'] ?? null;
+      const auth = init.headers.Authorization;
+      if (url.endsWith('/auth/v2/token')) {
+        const pair = Buffer.from(auth.slice('Basic '.length), 'base64').toString();
+        return jsonResponse({ access_token: `${pair}/${org ?? 'parent'}`, expires_in: 3600 });
+      }
+      return jsonResponse([{ org, auth }]);
+    });
+
+    const call = (tenant: string, orgId?: string) =>
+      runWithCredentials({ apiKey: tenant, apiSecret: `secret-${tenant}` }, async () => {
+        await Promise.resolve();
+        const result = await dispatchToolCall('umbrella_list_sites', orgId ? { orgId } : {});
+        expect(JSON.parse(textOf(result))).toEqual([{
+          org: orgId ?? null, auth: `Bearer ${tenant}:secret-${tenant}/${orgId ?? 'parent'}`,
+        }]);
+      });
+
+    await Promise.all([call('a', '111'), call('b', '222'), call('a')]);
+    await Promise.all([call('a'), call('b'), call('b', '111'), call('a', '222')]);
+  });
+
+  it('evicts the least recently used tuple at 500 entries and prunes expired tokens before eviction', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(100000);
+    const exchanges: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init: { headers: Record<string, string> }) => {
+      const org = init.headers['X-Umbrella-OrgId'];
+      if (url.endsWith('/auth/v2/token')) {
+        exchanges.push(org);
+        return jsonResponse({ access_token: `tok-${org}`, expires_in: org === '501' ? 1 : 3600 });
+      }
+      return jsonResponse([init.headers.Authorization, org]);
+    });
+    const call = async (orgId: number) => {
+      const result = await dispatchToolCall('umbrella_list_sites', { orgId });
+      expect(JSON.parse(textOf(result))).toEqual([`Bearer tok-${orgId}`, String(orgId)]);
+    };
+    try {
+      for (let id = 1; id <= 500; id++) await call(id);
+      await call(1); // Promote 1, leaving 2 as the oldest.
+      await call(501);
+      await call(1);
+      await call(2); // Re-fetch the evicted tuple.
+      expect(exchanges.slice(500)).toEqual(['501', '2']);
+      now.mockReturnValue(101000);
+      await call(502); // Expired 501 frees a slot, preserving the oldest live entry (4).
+      await call(4);
+      expect(exchanges.slice(500)).toEqual(['501', '2', '502']);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('umbrella_list_managed_customers calls GET /admin/v2/managed/customers with paging and never sends orgId', async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ access_token: 'tok', expires_in: 3600 }))
-      .mockResolvedValueOnce(jsonResponse([{ customerId: 12929, customerName: 'cisco', seats: 1000 }]));
+      .mockResolvedValueOnce(jsonResponse([{ customerId: 12929, seats: 1000 }]));
 
-    const result = await dispatchToolCall('umbrella_list_managed_customers', { limit: 50, page: 2, orgId: '777' });
+    const result = await dispatchToolCall('umbrella_list_managed_customers', { limit: 50, page: 2 });
 
-    expect(JSON.parse(textOf(result))).toEqual([{ customerId: 12929, customerName: 'cisco', seats: 1000 }]);
+    expect(JSON.parse(textOf(result))).toEqual([{ customerId: 12929, seats: 1000 }]);
     const parsed = new URL(fetchMock.mock.calls[1][0] as string);
     expect(parsed.pathname).toBe('/admin/v2/managed/customers');
     expect(parsed.searchParams.get('limit')).toBe('50');

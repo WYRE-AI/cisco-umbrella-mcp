@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **MSP / Multi-org child organizations (WYREAI-2112).** Every tool except the two customer listings takes an optional `orgId` that sets the `X-Umbrella-OrgId` header, so a parent (Multi-org or MSP console) API key can run any read against a child organization. New `umbrella_list_managed_customers` (`GET /admin/v2/managed/customers`) and `umbrella_list_provider_customers` (`GET /admin/v2/providers/customers`) list the child organizations and their `customerId`s. Cisco's DevNet docs put the header on the token request and its TAC note puts it on each API request, so it is sent on both, with a separate cached token per (key, orgId). `orgId` must be numeric. Without `orgId` nothing changes for existing single-organization keys. Not yet verified against a live MSP credential pair.
+- **MSP / Multi-org child organizations (WYREAI-2112).** Omit the optional `orgId` to use the key's own organization. A numeric ID of 1–18 digits sets `X-Umbrella-OrgId` on both token and API requests. Empty, whitespace-only, null or non-numeric values fail without falling back to the parent. The new `umbrella_list_managed_customers` and `umbrella_list_provider_customers` tools list child organizations and their `customerId` values on the parent console and reject `orgId`. The token cache holds up to 500 entries keyed by (key, orgId). Not yet verified against a live MSP credential pair.
+
 ### Security
 
 - Bump vite to 7.3.8 (via vitest ^3.2.4) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).

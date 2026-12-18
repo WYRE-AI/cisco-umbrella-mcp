@@ -55,18 +55,19 @@ const orgStore = new AsyncLocalStorage<string>();
 /** Umbrella organization IDs are numeric. Anything else is rejected before it can reach a header. */
 const ORG_ID_PATTERN = /^[0-9]{1,18}$/;
 
-/** Returns the normalized org ID, or throws if `value` is not a plausible Umbrella organization ID. Undefined/null/'' means "no child org". */
+/** Returns the normalized org ID, or throws if `value` is not a plausible Umbrella organization ID. Only undefined means "no child org". */
 export function normalizeOrgId(value: unknown): string | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
+  if (value === undefined) return undefined;
   const s = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : typeof value === 'string' ? value.trim() : '';
   if (!ORG_ID_PATTERN.test(s)) {
-    throw new Error('orgId must be a numeric Umbrella organization ID (use umbrella_list_managed_customers or umbrella_list_provider_customers to find it).');
+    throw new Error('orgId must be a numeric Umbrella organization ID of 1-18 digits (use umbrella_list_managed_customers or umbrella_list_provider_customers to find it).');
   }
   return s;
 }
 
-export function runWithOrgId<T>(orgId: string | undefined, fn: () => T): T {
-  return orgId ? orgStore.run(orgId, fn) : fn();
+export function runWithOrgId<T>(value: unknown, fn: () => T): T {
+  const orgId = normalizeOrgId(value);
+  return orgId === undefined ? fn() : orgStore.run(orgId, fn);
 }
 
 export function runWithCredentials<T>(creds: UmbrellaCredentials, fn: () => T): T {
@@ -77,12 +78,18 @@ export function getCredentials(): UmbrellaCredentials | null {
   const creds = getBaseCredentials();
   if (!creds) return null;
   const orgId = orgStore.getStore();
-  return orgId ? { ...creds, orgId } : creds;
+  return orgId === undefined ? creds : { ...creds, orgId };
 }
 
 function getBaseCredentials(): UmbrellaCredentials | null {
   const scoped = credStore.getStore();
-  if (scoped?.apiKey && scoped?.apiSecret) return { apiKey: scoped.apiKey, apiSecret: scoped.apiSecret };
+  const orgId = normalizeOrgId(scoped?.orgId);
+  if (scoped?.apiKey && scoped?.apiSecret) {
+    const { apiKey, apiSecret } = scoped;
+    return orgId === undefined ? { apiKey, apiSecret } : { apiKey, apiSecret, orgId };
+  }
+  // Never transfer a scoped child selection to a different credential pair.
+  if (orgId !== undefined) return null;
   const apiKey = process.env.CISCOUMBRELLA_API_KEY;
   const apiSecret = process.env.CISCOUMBRELLA_API_SECRET;
   if (!apiKey || !apiSecret) {
@@ -121,6 +128,7 @@ interface TokenState {
 // credential value can never collapse two distinct tenants onto the same
 // cache key - Cisco's docs don't constrain the charset of the API key/secret,
 // so that's a live possibility on a secret cache shared across tenants.
+const MAX_TOKEN_CACHE_SIZE = 500;
 const tokenCache = new Map<string, TokenState>();
 
 function cacheKeyFor(creds: UmbrellaCredentials): string {
@@ -191,9 +199,21 @@ async function getAccessToken(creds: UmbrellaCredentials, forceRefresh = false):
   const key = cacheKeyFor(creds);
   const cached = tokenCache.get(key);
   if (!forceRefresh && cached && cached.expireAt - REFRESH_SKEW_MS > Date.now()) {
+    // Map iteration order tracks recency, with the least recently used key first.
+    tokenCache.delete(key);
+    tokenCache.set(key, cached);
     return cached.accessToken;
   }
   const fresh = await requestAccessToken(creds);
+  const now = Date.now();
+  for (const [cacheKey, token] of tokenCache) {
+    if (token.expireAt <= now) tokenCache.delete(cacheKey);
+  }
+  tokenCache.delete(key); // A refresh also moves the entry to the newest position.
+  if (tokenCache.size >= MAX_TOKEN_CACHE_SIZE) {
+    const oldest = tokenCache.keys().next();
+    if (!oldest.done) tokenCache.delete(oldest.value);
+  }
   tokenCache.set(key, fresh);
   return fresh.accessToken;
 }
