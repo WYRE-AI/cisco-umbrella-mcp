@@ -135,7 +135,8 @@ interface TokenState {
 // cache key - Cisco's docs don't constrain the charset of the API key/secret,
 // so that's a live possibility on a secret cache shared across tenants.
 const MAX_TOKEN_CACHE_SIZE = 500;
-const tokenCache = new Map<string, TokenState>();
+const MAX_TOKEN_CACHE_ENTRIES_PER_CREDENTIALS = 25;
+const tokenCache = new Map<string, TokenState & { pair: string }>();
 
 function cacheKeyFor(creds: UmbrellaCredentials): string {
   return JSON.stringify([creds.apiKey, creds.apiSecret, creds.orgId ?? null]);
@@ -201,21 +202,45 @@ export async function requestAccessToken(creds: UmbrellaCredentials): Promise<To
   };
 }
 
+function cacheToken(key: string, creds: UmbrellaCredentials, fresh: TokenState): void {
+  const pair = JSON.stringify([creds.apiKey, creds.apiSecret]);
+  const now = Date.now();
+  const shares = new Map<string, { count: number; oldestKey: string }>();
+  for (const [cacheKey, token] of tokenCache) {
+    if (token.expireAt <= now) {
+      tokenCache.delete(cacheKey);
+      continue;
+    }
+    // Map order runs from least to most recently used.
+    const share = shares.get(token.pair);
+    if (share) share.count++;
+    else shares.set(token.pair, { count: 1, oldestKey: cacheKey });
+  }
+
+  if (!tokenCache.has(key)) {
+    const own = shares.get(pair);
+    if (own && own.count >= MAX_TOKEN_CACHE_ENTRIES_PER_CREDENTIALS) {
+      tokenCache.delete(own.oldestKey);
+    } else if (tokenCache.size >= MAX_TOKEN_CACHE_SIZE) {
+      // Normally every pair is within its share, so new tuples go uncached.
+      const excess = [...shares.values()].find(share => share.count > MAX_TOKEN_CACHE_ENTRIES_PER_CREDENTIALS);
+      if (!excess) return;
+      tokenCache.delete(excess.oldestKey);
+    }
+  }
+  tokenCache.set(key, { ...fresh, pair });
+}
+
 async function getAccessToken(creds: UmbrellaCredentials, forceRefresh = false): Promise<string> {
   const key = cacheKeyFor(creds);
   const cached = tokenCache.get(key);
   if (!forceRefresh && cached && cached.expireAt - REFRESH_SKEW_MS > Date.now()) {
+    tokenCache.delete(key);
+    tokenCache.set(key, cached);
     return cached.accessToken;
   }
   const fresh = await requestAccessToken(creds);
-  const now = Date.now();
-  for (const [cacheKey, token] of tokenCache) {
-    if (token.expireAt <= now) tokenCache.delete(cacheKey);
-  }
-  // At capacity, refresh existing tuples without displacing another live token.
-  if (tokenCache.size < MAX_TOKEN_CACHE_SIZE || tokenCache.has(key)) {
-    tokenCache.set(key, fresh);
-  }
+  cacheToken(key, creds, fresh);
   return fresh.accessToken;
 }
 

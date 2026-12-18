@@ -112,7 +112,7 @@ The optional `orgId` selects a child organization for a Multi-org or MSP parent 
 
 Both customer-listing tools always run on the parent console, reject an `orgId` argument and use the parent token without the header.
 
-The token cache prunes expired entries on each write and never evicts live entries. Once it holds 500 live entries across all keys, requests for new credential and organization combinations still receive fresh tokens, but those tokens are not cached until space opens up.
+The token cache prunes expired entries on each write and holds at most 500 live tokens. Each API key and secret pair can cache up to 25 tokens, one per organization including the parent. Adding another organization at that limit evicts only the pair’s own least recently used token. Live tokens are never evicted across tenants. If the cache is full and a pair is below its limit, requests for new organizations receive fresh tokens without caching them until space opens up.
 
 An alternative that needs no `orgId`: create an API key inside each child organization and connect each one separately.
 

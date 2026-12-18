@@ -210,39 +210,66 @@ describe('MSP child organization support (WYREAI-2112)', () => {
     await Promise.all([call('a'), call('b'), call('b', '111'), call('a', '222')]);
   });
 
-  it('preserves 500 live tokens and caches new tuples only after expiry frees space', async () => {
-    // Start after tokens from earlier tests in the shared cache have expired.
-    const start = Date.now() + 2 * 3600_000;
-    const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+  function mockTokenCache() {
     const exchanges: string[] = [];
     fetchMock.mockImplementation(async (url: string, init: { headers: Record<string, string> }) => {
       const org = init.headers['X-Umbrella-OrgId'];
       if (url.endsWith('/auth/v2/token')) {
         const pair = Buffer.from(init.headers.Authorization.slice('Basic '.length), 'base64').toString();
-        const token = `${pair}/${org}`;
+        const token = `${pair}/${org ?? 'parent'}`;
         exchanges.push(token);
         return jsonResponse({ access_token: token, expires_in: 3600 });
       }
       return jsonResponse([init.headers.Authorization, org]);
     });
-    const call = async (tenant: string, orgId: number) => {
-      const result = await runWithCredentials({ apiKey: tenant, apiSecret: 'secret' }, () =>
+    const call = async (apiKey: string, orgId?: number, apiSecret = 'secret') => {
+      const result = await runWithCredentials({ apiKey, apiSecret }, () =>
         dispatchToolCall('umbrella_list_sites', { orgId })
       );
-      expect(JSON.parse(textOf(result))).toEqual([`Bearer ${tenant}:secret/${orgId}`, String(orgId)]);
+      expect(JSON.parse(textOf(result))).toEqual([
+        `Bearer ${apiKey}:${apiSecret}/${orgId ?? 'parent'}`, orgId === undefined ? null : String(orgId),
+      ]);
     };
+    return { exchanges, call };
+  }
+
+  it('evicts only the least recently used org of the pair at its limit', async () => {
+    const { exchanges, call } = mockTokenCache();
+    // Same key, different secrets must have independent shares.
+    await call('key', undefined, 'b');
+    await call('key', 2, 'b');
+    for (let id = 1; id <= 25; id++) await call('key', id, 'a');
+    expect(exchanges).toHaveLength(27);
+
+    await call('key', 1, 'a'); // Move org 1 behind org 2 in recency order.
+    await call('key', 26, 'a');
+    await call('key', 1, 'a');
+    await call('key', 2, 'a'); // Re-exchange for the evicted org.
+    await call('key', 2, 'a');
+    await call('key', undefined, 'b');
+    await call('key', 2, 'b');
+    expect(exchanges.slice(27)).toEqual(['key:a/26', 'key:a/2']);
+  });
+
+  it('serves new pairs uncached at 500 live entries until expiry frees space', async () => {
+    // Start after tokens from earlier tests in the shared cache have expired.
+    const start = Date.now() + 2 * 3600_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const { exchanges, call } = mockTokenCache();
     try {
-      for (let id = 1; id <= 500; id++) await call('a', id);
-      await call('b', 1);
-      await call('b', 1);
-      await call('a', 1);
-      await call('a', 500);
-      expect(exchanges.slice(500)).toEqual(['b:secret/1', 'b:secret/1']);
+      for (let i = 0; i < 20; i++) {
+        for (let id = 1; id <= 25; id++) await call(`pair-${i}`, id);
+      }
+      await call('new');
+      await call('new');
+      await call('pair-0', 1);
+      await call('pair-19', 25);
+      expect(exchanges.slice(500)).toEqual(['new:secret/parent', 'new:secret/parent']);
 
       now.mockReturnValue(start + 3600_000);
-      await call('b', 1);
-      await call('b', 1);
-      expect(exchanges.slice(502)).toEqual(['b:secret/1']);
+      await call('new');
+      await call('new');
+      expect(exchanges.slice(502)).toEqual(['new:secret/parent']);
     } finally {
       now.mockRestore();
     }
